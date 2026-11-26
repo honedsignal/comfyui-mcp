@@ -65,11 +65,81 @@ function isAuthorized(req: http.IncomingMessage, token: string): boolean {
   return false;
 }
 
-function readBody(req: http.IncomingMessage): Promise<unknown> {
+/** Request-body ceiling. MCP client requests are small JSON-RPC frames; this only
+ *  stops a client from exhausting memory. Override with COMFYUI_MCP_HTTP_MAX_BODY_MB. */
+export function maxBodyBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const mb = Number(env.COMFYUI_MCP_HTTP_MAX_BODY_MB);
+  return Number.isFinite(mb) && mb > 0 ? Math.floor(mb * 1024 * 1024) : 32 * 1024 * 1024;
+}
+
+export class BodyTooLargeError extends Error {}
+
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+function hostnameOf(value: string | undefined, withScheme: boolean): string | undefined {
+  if (!value) return undefined;
+  try {
+    return new URL(withScheme ? value : `http://${value}`).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Browser-reachability guard for a LOOPBACK bind, applied only when no token is
+ * configured: with a token, the token is the gate (and a tunnel forwards a public
+ * Host), so this verdict passes unconditionally — the caller relies on that and
+ * applies the verdict on every loopback bind. The Host name is compared as
+ * written (never resolved), which defeats DNS rebinding; a browser Origin that
+ * is not a loopback page is refused. This endpoint's browser client is the local
+ * ComfyUI page, so unlike the panel bridge no LAN origin is allowed here.
+ * Non-browser MCP clients send no Origin and are unaffected.
+ */
+export function loopbackRequestVerdict(
+  headers: http.IncomingHttpHeaders,
+  tokenConfigured: boolean,
+): { ok: true } | { ok: false; reason: string } {
+  if (tokenConfigured) return { ok: true };
+  const host = hostnameOf(headers.host, false);
+  if (!host || !LOOPBACK_HOSTNAMES.has(host)) {
+    return { ok: false, reason: `untrusted Host header ${JSON.stringify(headers.host ?? null)}` };
+  }
+  const origin = headers.origin;
+  if (origin !== undefined) {
+    const oh = hostnameOf(origin, true);
+    if (!oh || !LOOPBACK_HOSTNAMES.has(oh)) {
+      return { ok: false, reason: `cross-origin request from ${JSON.stringify(origin)}` };
+    }
+  }
+  return { ok: true };
+}
+
+function readBody(req: http.IncomingMessage, limit = maxBodyBytes()): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > limit) {
+      req.resume();
+      return reject(new BodyTooLargeError(`request body exceeds ${limit} bytes`));
+    }
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c as Buffer));
+    let total = 0;
+    let tooLarge = false;
+    req.on("data", (c) => {
+      if (tooLarge) return; // drain and discard the rest
+      total += (c as Buffer).length;
+      if (total > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        // Reject now instead of at end-of-stream, so an endless chunked body
+        // cannot hold the request open; the handler answers 413 while the
+        // rest of the body drains into the discard branch above.
+        reject(new BodyTooLargeError(`request body exceeds ${limit} bytes`));
+        return;
+      }
+      chunks.push(c as Buffer);
+    });
     req.on("end", () => {
+      if (tooLarge) return;
       const raw = Buffer.concat(chunks).toString("utf-8");
       if (raw.length === 0) return resolve(undefined);
       try {
@@ -123,9 +193,28 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<http.Ser
     );
   }
 
+  const loopbackBind = LOOPBACK_HOSTS.has(opts.host.toLowerCase());
+
   const httpServer = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      // Loopback endpoint: guard against browsers (rebinding / cross-site).
+      // The verdict itself passes when a token is configured — then the token
+      // is the gate, and a tunnel forwards a public Host.
+      if (loopbackBind) {
+        const verdict = loopbackRequestVerdict(req.headers, !!token);
+        if (!verdict.ok) {
+          logger.warn(`HTTP MCP request refused: ${verdict.reason}`);
+          sendJsonError(res, 403, "Forbidden");
+          return;
+        }
+      }
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://localhost");
+      } catch {
+        sendJsonError(res, 400, "Bad request URL");
+        return;
+      }
       if (url.pathname !== path) {
         sendJsonError(res, 404, `Not found. MCP endpoint is ${path}`);
         return;
@@ -142,7 +231,16 @@ export async function startHttpServer(opts: HttpServerOptions): Promise<http.Ser
       let transport = sessionId ? transports.get(sessionId) : undefined;
 
       if (req.method === "POST") {
-        const body = await readBody(req);
+        let body: unknown;
+        try {
+          body = await readBody(req);
+        } catch (err) {
+          if (err instanceof BodyTooLargeError) {
+            sendJsonError(res, 413, "Request body too large");
+            return;
+          }
+          throw err;
+        }
         if (!transport) {
           if (!isInitializeRequest(body)) {
             sendJsonError(res, 400, "No valid session: first request must be an initialize request");
