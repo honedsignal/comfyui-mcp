@@ -4635,7 +4635,6 @@ describe("tabServerOrigin (server-observed handshake Origin — #509 spoof gate)
     "http://127.0.0.1:8188/",
     "http://127.0.0.1:8188?token=secret",
     "http://user:pass@127.0.0.1:8188",
-    "ws://127.0.0.1:8188",
   ])("rejects a non-origin handshake value %s", async (origin) => {
     // A tokenless local client can write the HTTP header, so syntax normalization
     // must not turn a path/query/userinfo/unsupported scheme into origin data.
@@ -4643,6 +4642,11 @@ describe("tabServerOrigin (server-observed handshake Origin — #509 spoof gate)
     await waitFor(() => expect(bridge.canReach("tab-origin-3")).toBe(true));
     expect(bridge.tabServerOrigin("tab-origin-3")).toBeUndefined();
     s.close();
+  });
+
+  it("refuses an unsupported-scheme Origin (ws:) at the upgrade — no browser sends one", async () => {
+    await expect(connectWithOrigin("tab-origin-4", "ws://127.0.0.1:8188")).rejects.toThrow(/403/);
+    expect(bridge.canReach("tab-origin-4")).toBe(false);
   });
 });
 
