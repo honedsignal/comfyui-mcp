@@ -8,6 +8,11 @@ All notable changes to this project are documented here. This project adheres to
 
 ### MCP
 
+#### Security
+- The tokenless loopback panel bridge no longer admits WebSockets from arbitrary web pages. Browsers apply no CORS to WebSockets, so any open page could connect, send `user_message` turns to the agent, and be marked trusted-local. The upgrade now requires a loopback `Host` (defeats DNS rebinding) and, when a browser sends an `Origin`, a non-public page: loopback on any port, a LAN IP or LAN name, the configured `COMFYUI_URL`, or an entry in the new `COMFYUI_MCP_BRIDGE_ALLOWED_ORIGINS` (comma-separated). Non-browser local clients (no `Origin`) are unchanged.
+- The tokenless loopback HTTP MCP endpoint (`--http`) refuses requests whose `Host` is not a loopback name and browser requests from a non-loopback `Origin`, closing DNS-rebinding and cross-site access to the tool surface. Token-configured and tunnel endpoints are unchanged (the token is the gate).
+- The HTTP MCP endpoint caps request bodies (default 32 MiB, `COMFYUI_MCP_HTTP_MAX_BODY_MB`) and answers 413 beyond it, instead of buffering an unbounded body.
+
 #### Fixed
 - The panel chat no longer reports the user's own MCP servers. Servers inherited from `~/.claude.json` (a personal server that is down, or one waiting on a sign-in) were narrated as "⚠️ MCP server … is unavailable to the agent" at every session start and again after every turn's reconnect attempt, although they have nothing to do with ComfyUI. The health watch now covers only the servers the panel provides itself (`comfyui` and the live-graph `panel` server, #1524 / #2742); inherited ones are logged instead of shown, are not reconnected, and are still listed by `panel_list_mcp`.
 - `get_image` (action:"get") on a video/audio output that exceeds the 32 MB /view cap no longer prescribes `max_preview_dimension` and action:"convert" (image-only remedies that cannot act on an .mp4); the refusal now names the file's on-disk path when the server is local and the direct /view URL for a no-limit download. A /view body that stalls past the HTTP ceiling (`COMFYUI_MCP_HTTP_TIMEOUT_S`, default 120 s) now reports a structured `VIEW_READ_TIMEOUT` naming the file and the remedy instead of the bare "The operation was aborted due to timeout". (#3002)
