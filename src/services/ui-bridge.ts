@@ -16,9 +16,11 @@
 // events (`hello`, `user_message`) and flow to `onPanelMessage`.
 
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { resolveLocale, trFor, type Locale } from "../i18n/index.js";
 import { logger } from "../utils/logger.js";
+import { getComfyUIBaseUrl } from "../config.js";
 import { attachPanelAnswered, inheritPanelAnswered } from "./panel-answered.js";
 import { attachPanelRefusal, hasOwnField, readPanelRefusal } from "./panel-refusal.js";
 import {
@@ -3108,7 +3110,18 @@ export class UiBridge {
             logger.warn("[ui-bridge] rejected a bridge connection with a missing/invalid token");
             cb(false, 401, "Unauthorized");
           }
-        : undefined,
+        : (info, cb) => {
+            // Tokenless loopback listener. Browsers do not apply CORS to WebSockets, so
+            // without this any web page the user has open could connect and send
+            // user_message turns to the agent (and be marked trusted-local).
+            const verdict = tokenlessBridgeUpgradeVerdict(info.req.headers, {
+              comfyuiOrigin: safeComfyUIOrigin(),
+              extraOrigins: process.env.COMFYUI_MCP_BRIDGE_ALLOWED_ORIGINS,
+            });
+            if (verdict.ok) return cb(true);
+            logger.warn(`[ui-bridge] rejected a bridge connection: ${verdict.reason}`);
+            cb(false, 403, "Forbidden");
+          },
     });
 
     wss.on("listening", () => {
@@ -8053,6 +8066,110 @@ export class UiBridge {
 export function isLoopbackBindHost(host: string): boolean {
   const h = host.trim().toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+function firstHeader(v: string | string[] | undefined): string | undefined {
+  return Array.isArray(v) ? (v.length === 1 ? v[0] : undefined) : v;
+}
+
+function originOf(raw: string): string | undefined {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    return u.origin.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True for a hostname no public web page can be served from: loopback, private or
+ * link-local IP literals, single-label names, and the private-use suffixes. The
+ * threat this guards against is a page on the public internet; LAN ComfyUI hosts
+ * (#952: several at once) must keep working without configuration.
+ */
+export function isNonPublicHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!h) return false;
+  if (h === "localhost") return true;
+  const fam = isIP(h);
+  if (fam === 4) {
+    const [a, b] = h.split(".").map(Number);
+    return (
+      a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  }
+  if (fam === 6) {
+    if (h === "::1") return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+    if (mapped) return isNonPublicHostname(mapped[1]);
+    return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h);
+  }
+  if (!h.includes(".")) return true; // single-label LAN name (e.g. a Windows host name)
+  return [".local", ".lan", ".home.arpa", ".internal"].some((sfx) => h.endsWith(sfx));
+}
+
+function safeComfyUIOrigin(): string | undefined {
+  try {
+    return originOf(getComfyUIBaseUrl());
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Admission rule for the TOKENLESS loopback bridge listener.
+ *
+ *  - Host must name a loopback host as written (never DNS-resolved), so a
+ *    DNS-rebinding page whose name points at 127.0.0.1 is refused.
+ *  - A browser always sends Origin on a WebSocket upgrade. When present it must
+ *    be a non-public page (loopback on any port, a LAN IP or LAN name — see
+ *    isNonPublicHostname), the configured ComfyUI origin, or listed in
+ *    COMFYUI_MCP_BRIDGE_ALLOWED_ORIGINS. A public internet page is refused.
+ *    The LAN allowance is a deliberate tradeoff, not a trust claim: it keeps
+ *    multi-machine LAN ComfyUI setups working without configuration, and it
+ *    means a malicious page served from inside the LAN is admitted — the
+ *    threat model here is the public internet, not the local network.
+ *  - No Origin means a local non-browser process, which was already able to
+ *    connect and is trusted the same as before.
+ */
+export function tokenlessBridgeUpgradeVerdict(
+  headers: Record<string, string | string[] | undefined>,
+  opts: { comfyuiOrigin?: string; extraOrigins?: string } = {},
+): { ok: true } | { ok: false; reason: string } {
+  const host = firstHeader(headers["host"]);
+  let hostname: string | undefined;
+  try {
+    hostname = host ? new URL(`http://${host}`).hostname.toLowerCase() : undefined;
+  } catch {
+    hostname = undefined;
+  }
+  if (!hostname || !LOOPBACK_HOSTNAMES.has(hostname)) {
+    return { ok: false, reason: `untrusted Host header ${JSON.stringify(host ?? null)}` };
+  }
+
+  const rawOrigin = headers["origin"];
+  if (rawOrigin === undefined) return { ok: true };
+  const originHeader = firstHeader(rawOrigin);
+  const origin = originHeader ? originOf(originHeader) : undefined;
+  if (!origin) return { ok: false, reason: `unusable Origin ${JSON.stringify(rawOrigin)}` };
+
+  if (isNonPublicHostname(new URL(origin).hostname)) return { ok: true };
+  if (opts.comfyuiOrigin && origin === opts.comfyuiOrigin.toLowerCase()) return { ok: true };
+  const extra = (opts.extraOrigins ?? "")
+    .split(",")
+    .map((s) => (s.trim() ? originOf(s) : undefined))
+    .filter((s): s is string => !!s);
+  if (extra.includes(origin)) return { ok: true };
+  return {
+    ok: false,
+    reason:
+      `Origin ${origin} is not the ComfyUI page (set COMFYUI_MCP_BRIDGE_ALLOWED_ORIGINS ` +
+      `to allow it)`,
+  };
 }
 
 // Module-level singleton (the last bridge started in this process).
